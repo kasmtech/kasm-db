@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# Fail closed: a failing stage in a pipeline must not be masked by a later one.
+set -o pipefail
+
 for arg; do
     case "$arg" in
         image=*)
@@ -59,7 +62,7 @@ check_image(){
 
     if ! docker image inspect "$IMAGE" &>/dev/null; then
         echo "Image does not exists. Building an image to scan"
-        build_image
+        build_image || die "Image build failed"
     fi
 }
 
@@ -82,7 +85,15 @@ build_image(){
         .
 }
 
+die(){
+    echo "ERROR: $*" >&2
+    clean_up_audit_file
+    rm -f "${TMP_FILE}"
+    exit 1
+}
+
 get_audit(){
+    local REPORT="${ROOT_DIR}/trivy-complete-report-${PLATFORM}.json"
     check_image
     # Getting all critical and high vulnerabilities from trivy
     trivy image \
@@ -91,19 +102,40 @@ get_audit(){
         --list-all-pkgs=false \
         --format json \
         "$IMAGE" \
-        >"${ROOT_DIR}/trivy-complete-report-${PLATFORM}.json"
-    if [[ $? -gt 0 ]]; then
-        echo "Trivy scan failed"
-        clean_up_audit_file
-        exit 1
+        >"${REPORT}" \
+        || die "Trivy scan failed"
+
+    # A truncated or empty report must not be read as "no vulnerabilities"
+    jq -e 'type == "object" and has("SchemaVersion")' "${REPORT}" >/dev/null 2>&1 \
+        || die "Trivy report ${REPORT} is missing or not a valid Trivy JSON report"
+
+    trivy convert --format table "${REPORT}" \
+        || die "Trivy report conversion failed"
+
+    [[ -r "${SCRIPT_DIR}/audit_justification.jq" ]] \
+        || die "Filter ${SCRIPT_DIR}/audit_justification.jq is missing or unreadable"
+
+    jq -f "${SCRIPT_DIR}/audit_justification.jq" "${REPORT}" > "${AUDIT_FILE}" \
+        || die "jq failed to convert the Trivy report"
+
+    # Must be exactly one object with a vulnerabilities array (empty array = clean scan)
+    jq -e -s 'length == 1 and (.[0] | type == "object" and (.vulnerabilities | type == "array"))' \
+        "${AUDIT_FILE}" >/dev/null 2>&1 \
+        || die "Converted audit ${AUDIT_FILE} is not a valid audit object"
+
+    cp "${AUDIT_FILE}" "${ROOT_DIR}/audit-report-${PLATFORM}.json" \
+        || die "Could not copy audit report"
+}
+
+# Populate VULNS from the validated audit file; abort if jq fails.
+load_audit_vulns(){
+    local OUT
+    OUT=$(jq -r '.vulnerabilities[] | .unique_finding' "${AUDIT_FILE}") \
+        || die "Failed to read vulnerabilities from ${AUDIT_FILE}"
+    VULNS=()
+    if [[ -n $OUT ]]; then
+        mapfile -t VULNS <<<"$OUT"
     fi
-
-    trivy convert --format table "${ROOT_DIR}/trivy-complete-report-${PLATFORM}.json"
-
-    jq -f "${SCRIPT_DIR}/audit_justification.jq" \
-        "${ROOT_DIR}/trivy-complete-report-${PLATFORM}.json" \
-        > "${AUDIT_FILE}"
-    cp "${AUDIT_FILE}" "${ROOT_DIR}/audit-report-${PLATFORM}.json"
 }
 
 clean_up_audit_file(){
@@ -118,7 +150,7 @@ update_file_hash(){
 
 add_justification(){
     # Extract unique package@range identifiers from audit file
-    IFS=$'\n' read -d '' -r -a VULNS < <(jq -r '.vulnerabilities[] | .unique_finding' "$AUDIT_FILE"; printf '\0')
+    load_audit_vulns
 
     echo -e "=== Adding justification for unjustified package === \n"
 
@@ -188,7 +220,7 @@ add_justification(){
 }
 
 check_for_justification(){
-    IFS=$'\n' read -d '' -r -a VULNS < <(jq -r '.vulnerabilities[] | .unique_finding' "$AUDIT_FILE"; printf '\0')
+    load_audit_vulns
 
     echo -e "=== Checking tracked justification for package ===\n"
     if [[ ${#VULNS[@]} -eq 0 ]]; then
