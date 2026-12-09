@@ -105,11 +105,20 @@ get_audit(){
         >"${REPORT}" \
         || die "Trivy scan failed"
 
-    # A truncated or empty report must not be read as "no vulnerabilities"
-    jq -e 'type == "object" and has("SchemaVersion")' "${REPORT}" >/dev/null 2>&1 \
-        || die "Trivy report ${REPORT} is missing or not a valid Trivy JSON report"
+    # A truncated, empty or malformed report must not be read as "no vulnerabilities".
+    # Require one report object with a supported schema version; Results, when present,
+    # must be an array of objects, and each present Vulnerabilities an array of objects.
+    # Omitted or null optional fields (empty results) are accepted.
+    jq -e -s '
+        def objs: type == "array" and all(.[]; type == "object");
+        length == 1 and (.[0] |
+            type == "object"
+            and (.SchemaVersion | type == "number" and . == 2)
+            and ((.Results // []) | objs
+                 and all(.[]; (.Vulnerabilities // []) | objs)))' "${REPORT}" >/dev/null 2>&1 \
+        || die "Trivy report ${REPORT} is missing, malformed or has an unsupported schema version (expected 2)"
 
-    trivy convert --format table "${REPORT}" \
+    trivy convert --exit-code 0 --format table "${REPORT}" \
         || die "Trivy report conversion failed"
 
     [[ -r "${SCRIPT_DIR}/audit_justification.jq" ]] \
@@ -134,7 +143,11 @@ load_audit_vulns(){
         || die "Failed to read vulnerabilities from ${AUDIT_FILE}"
     VULNS=()
     if [[ -n $OUT ]]; then
-        mapfile -t VULNS <<<"$OUT"
+        # while-read instead of mapfile: mapfile needs Bash 4+ (macOS ships 3.2)
+        local LINE
+        while IFS= read -r LINE; do
+            VULNS+=("$LINE")
+        done <<<"$OUT"
     fi
 }
 
